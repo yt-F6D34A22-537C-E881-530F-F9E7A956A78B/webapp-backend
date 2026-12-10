@@ -365,13 +365,15 @@ FAVORITES_DEFAULT = {}
 # 対象外のモードとその理由：
 # - compare：CSVファイルを保存できないことと、比較元・比較先という他モードと
 #   異なる2日付モデルを持つため（未対応。今回のスコープ外）。
-# - heuristics：結果テーブルが2行ヘッダ・適用ルールのハイライト等、他モードより
-#   大幅に複雑な専用の描画ロジック（screening.js の updateTableHeader/showResults の
-#   heuristics 分岐）を持ち、お気に入りモードの縦積み表示（複数モードの結果を
-#   1ページに並べて表示）へそのまま転用するとフロントエンドの複雑性・保守コストが
-#   大きく増すため、今回のスコープからいったん除外した（将来、該当ロジックを
-#   共通関数へ切り出した上で対応する余地はある）。
-ALLOWED_FAVORITE_MODES = {"ratio", "date", "dateDown", "block", "marginBb"}
+# - symbolSearch：基準日が常に最新日で、保存すべき「条件」が検索語そのものである
+#   ため、お気に入り（条件を保存して一括実行する機能）の対象外とした。
+# heuristics・shortEntry・bottomEntry・distribution は対象（screening.js の
+# updateTableHeader/showResults が表の id を引数で受け取る形に汎用化済みのため、
+# heuristics の2行ヘッダもお気に入りの各セクションへそのまま描画できる）。
+ALLOWED_FAVORITE_MODES = {
+    "ratio", "date", "dateDown", "block", "marginBb",
+    "shortEntry", "bottomEntry", "distribution", "heuristics",
+}
 
 
 def _get_favorites_for_write():
