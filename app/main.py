@@ -29,6 +29,11 @@ from app.quiz import (
     QUIZ_JUDGE_DAYS, QUIZ_MAX_ATTEMPTS, build_filters, pick_candidates, filter_answerable,
     format_date_key, judge_direction, calc_change_pct, evaluate_guess,
 )
+from app.market_breadth import (
+    TIMEFRAMES as BREADTH_TIMEFRAMES, MARKET_LABELS as BREADTH_MARKET_LABELS,
+    DEFAULT_LIMIT as BREADTH_DEFAULT_LIMIT, MAX_LIMIT as BREADTH_MAX_LIMIT,
+    pick_bar_dates, build_bar,
+)
 
 import yfinance as yf
 warnings.filterwarnings("ignore")
@@ -407,6 +412,7 @@ RAW_MARGIN_PREFIX = BASE_URL + "margin/"  # margin_YYYYMMDD.json 形式（script
 RAW_SHORT_ENTRY_PREFIX = BASE_URL + "short_entry/"  # short_entry_YYYYMMDD.json 形式（scripts/short_entry.js が生成する空売りエントリー検出の日次アーカイブ）
 RAW_BOTTOM_ENTRY_PREFIX = BASE_URL + "bottom_entry/"  # bottom_entry_YYYYMMDD.json 形式（scripts/bottom_entry.js が生成する買い目線の下げ止まり検出の日次アーカイブ）
 RAW_DISTRIBUTION_PREFIX = BASE_URL + "distribution/"  # distribution_YYYYMMDD.json 形式（scripts/distribution.js が生成する売り抜け検出の日次アーカイブ）
+RAW_MARKET_BREADTH_PREFIX = BASE_URL + "market_breadth/"  # market_breadth_YYYYMMDD.json 形式（scripts/market_breadth.js が生成する市場別・業種別の騰落と寄与度の日次アーカイブ）
 
 # ============================
 # GitHub API URL（BASE_URL から抽出）
@@ -1170,6 +1176,133 @@ def get_distribution_dates():
 
     except Exception as e:
         return {"error": "exception", "detail": str(e)}
+
+# ============================
+# 市場騰落（market_breadth。2026-12 追加）
+#   GET /market_breadth_dates   アーカイブの日付一覧（降順）
+#   GET /market_breadth         指定日のアーカイブ（日足・週足・月足それぞれの市場別／業種別／市場への寄与度）
+#   GET /market_breadth_series  チャート用の時系列（timeframe は /chart と同じ 1d / 1wk / 1mo）
+# アーカイブは scripts/market_breadth.js が生成する。本ブロックは読み取り専用で、集計・算出は行わない
+# （足の組み立ては app/market_breadth.py）。
+# ============================
+MARKET_BREADTH_DATE_PATTERN = re.compile(r"^\d{8}$")
+MARKET_BREADTH_DATES_CACHE_TTL_SEC = 300      # 5分（get_ohlcv_dates と同じ）
+MARKET_BREADTH_LATEST_CACHE_TTL_SEC = 300     # 最新日のアーカイブは1日に複数回上書きされ得るため短い TTL で再取得する
+MARKET_BREADTH_ARCHIVE_CACHE_MAX = 400        # 1ファイル約17KB。過去日は不変のため LRU で保持する
+MARKET_BREADTH_FETCH_MAX_WORKERS = 8
+MARKET_BREADTH_SECTOR_MAX_LENGTH = 20
+
+_market_breadth_dates_cache: list[str] = []   # 降順
+_market_breadth_dates_cache_at: float = 0.0
+_market_breadth_archive_cache: "OrderedDict[str, tuple[dict, float]]" = OrderedDict()  # date -> (data, fetched_at)
+_market_breadth_archive_cache_lock = threading.Lock()
+
+def list_market_breadth_dates() -> list[str] | None:
+    """GitHub trees API から data/market_breadth/**/market_breadth_YYYYMMDD.json を抽出し降順で返す。
+    取得に失敗した場合は None（アーカイブが0件の場合の空リストと区別する）。"""
+    try:
+        resp = requests.get(GIT_TREE_API, headers=github_headers())
+        resp.raise_for_status()
+        tree = resp.json().get("tree", [])
+        dates = [
+            m.group(1)
+            for item in tree
+            if (m := re.match(r"data/market_breadth/\d{6}/market_breadth_(\d{8})\.json$", item.get("path", "")))
+        ]
+        return sorted(dates, reverse=True)
+    except Exception as e:
+        print("Failed to list market_breadth dates:", e)
+        return None
+
+def get_market_breadth_dates() -> list[str] | None:
+    """アーカイブの日付一覧を TTL キャッシュ付きで返す。取得に失敗した場合は直前のキャッシュを返し、
+    一度も取得できていなければ None（0件の場合の空リストと区別する）。"""
+    global _market_breadth_dates_cache, _market_breadth_dates_cache_at
+    if _market_breadth_dates_cache_at == 0.0 or (time.time() - _market_breadth_dates_cache_at) > MARKET_BREADTH_DATES_CACHE_TTL_SEC:
+        dates = list_market_breadth_dates()
+        if dates is not None:
+            _market_breadth_dates_cache = dates
+            _market_breadth_dates_cache_at = time.time()
+        elif _market_breadth_dates_cache_at == 0.0:
+            return None
+    return _market_breadth_dates_cache
+
+def get_market_breadth_archive(date: str) -> dict:
+    """1日分の market_breadth アーカイブを LRU キャッシュ付きで取得する（失敗時は空 dict。失敗はキャッシュしない）。"""
+    dates = get_market_breadth_dates()
+    is_latest = bool(dates) and date == dates[0]
+    with _market_breadth_archive_cache_lock:
+        cached = _market_breadth_archive_cache.get(date)
+        if cached and (not is_latest or (time.time() - cached[1]) < MARKET_BREADTH_LATEST_CACHE_TTL_SEC):
+            _market_breadth_archive_cache.move_to_end(date)
+            return cached[0]
+
+    try:  # 通信はロックの外で行う
+        resp = requests.get(
+            f"{RAW_MARKET_BREADTH_PREFIX}{date[:6]}/market_breadth_{date}.json",
+            headers=github_headers(), timeout=30,
+        )
+        resp.raise_for_status()
+        data = json.loads(resp.text)
+    except Exception as e:
+        print(f"Failed to load market_breadth_{date}.json:", e)
+        return {}
+
+    with _market_breadth_archive_cache_lock:
+        _market_breadth_archive_cache[date] = (data, time.time())
+        _market_breadth_archive_cache.move_to_end(date)
+        while len(_market_breadth_archive_cache) > MARKET_BREADTH_ARCHIVE_CACHE_MAX:
+            _market_breadth_archive_cache.popitem(last=False)
+    return data
+
+@app.get("/market_breadth_dates")
+def market_breadth_dates():
+    dates = get_market_breadth_dates()
+    if dates is None:
+        return {"error": "failed to list market_breadth dates"}
+    return {"status": "ok", "dates": dates}
+
+@app.get("/market_breadth")
+def market_breadth(target_date: str):
+    # target_date は一覧に含まれる日付のみ許可する（URL の組み立てに任意の文字列を使わない）
+    dates = get_market_breadth_dates()
+    if dates is None:
+        return {"error": "failed to list market_breadth dates"}
+    if not MARKET_BREADTH_DATE_PATTERN.match(target_date) or target_date not in dates:
+        return {"error": "invalid target_date", "detail": "market_breadth アーカイブに存在する日付（YYYYMMDD）を指定してください。"}
+    data = get_market_breadth_archive(target_date)
+    if not data:
+        return {"error": "failed to load market_breadth"}
+    return {"status": "ok", "data": data}
+
+@app.get("/market_breadth_series")
+def market_breadth_series(
+    timeframe: str = "1d",
+    market: str = "プライム",
+    sector: str | None = None,
+    limit: int = BREADTH_DEFAULT_LIMIT,
+):
+    if timeframe not in BREADTH_TIMEFRAMES:
+        return {"error": "invalid timeframe"}
+    if market not in BREADTH_MARKET_LABELS:
+        return {"error": "invalid market", "detail": "プライム / スタンダード / グロース のいずれかを指定してください。"}
+    if sector is not None and (not sector.strip() or len(sector) > MARKET_BREADTH_SECTOR_MAX_LENGTH):
+        return {"error": "invalid sector"}
+    if not 1 <= limit <= BREADTH_MAX_LIMIT:
+        return {"error": "invalid limit", "detail": f"1〜{BREADTH_MAX_LIMIT} で指定してください。"}
+
+    dates = get_market_breadth_dates()
+    if dates is None:
+        return {"error": "failed to list market_breadth dates"}
+    picked = pick_bar_dates(dates, timeframe, limit)
+    if not picked:
+        return {"error": "no data"}
+    with ThreadPoolExecutor(max_workers=MARKET_BREADTH_FETCH_MAX_WORKERS) as executor:
+        archives = list(executor.map(get_market_breadth_archive, picked))
+    bars = [bar for a in archives if a and (bar := build_bar(a, timeframe, market, sector))]
+    if not bars:
+        return {"error": "no data"}
+    return {"status": "ok", "timeframe": timeframe, "market": market, "sector": sector, "bars": bars}
 
 # ============================
 # /screening（ratio + date_ranking + heuristics）
