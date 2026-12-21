@@ -45,10 +45,10 @@ def pick_bar_dates(dates_desc: list[str], timeframe: str, limit: int) -> list[st
 
 
 def _top_sum(rows) -> float | None:
-    """寄与度の上位 CONTRIB_TOP_SUM_N 件の合計。行は [コード, 銘柄名, 寄与度] で、寄与度の大きい順に並んでいる前提。"""
+    """寄与度の上位 CONTRIB_TOP_SUM_N 件の合計（小数3桁）。行は [コード, 銘柄名, 寄与度] で、寄与度の大きい順に並んでいる前提。"""
     if not rows:
         return None
-    return round(sum(r[2] for r in rows[:CONTRIB_TOP_SUM_N]), 2)
+    return round(sum(r[2] for r in rows[:CONTRIB_TOP_SUM_N]), 3)
 
 
 def build_bar(archive: dict, timeframe: str, market: str, sector: str | None) -> dict | None:
