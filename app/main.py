@@ -64,13 +64,15 @@ def github_headers():
     return headers
 
 # ============================
-# 復習ページ機能：しおり・メモの保存（2026-09 追加）
+# 相場ノート機能：書き込みの共通基盤（2026-09 に復習ページとして追加。2026-12 に相場ノートへ併合）
 # ============================
-# 保存先はフロントエンド（webapp-frontend）リポジトリの data/review_notes.json。
+# 保存先はフロントエンド（webapp-frontend）リポジトリの data/notes.json・data/notes_user.json・
+# assets/notes/（画像）。お気に入りモード（data/favorites.json）も、本節のトークン・合言葉・
+# 汎用ヘルパーを共用している。
 #
 # 権限分離の方針（2026-09 更新）：
 # 既存の GITHUB_TOKEN は batches リポジトリの読み取り専用（Raw取得・trees API）
-# として使い続け、変更しない。復習ページ機能の書き込み（Contents APIでの
+# として使い続け、変更しない。相場ノート機能の書き込み（Contents APIでの
 # コミット）には、webapp-frontend リポジトリへの Contents: Read and write
 # 権限のみを持つ別トークンを新たに発行し、REVIEW_GITHUB_TOKEN として設定する。
 # こうすることで、既存の読み取り専用トークンに書き込み権限を付与する必要が
@@ -81,9 +83,9 @@ REVIEW_GITHUB_TOKEN = os.getenv("REVIEW_GITHUB_TOKEN")
 
 def review_github_headers():
     """
-    復習ページ機能（review_notes.json / review_chapters.json）専用の
-    GitHub API 用ヘッダ。既存の github_headers()（GITHUB_TOKEN・batches用）
-    とは意図的に分離している。
+    相場ノート機能（notes.json / notes_user.json / assets/notes/）とお気に入り機能
+    （favorites.json）で共用する GitHub API 用ヘッダ。既存の github_headers()
+    （GITHUB_TOKEN・batches用）とは意図的に分離している。
     """
     headers = {}
     if REVIEW_GITHUB_TOKEN:
@@ -101,26 +103,29 @@ REVIEW_API_SECRET = os.getenv("REVIEW_API_SECRET")
 REVIEW_NOTES_REPO_OWNER = "yt-f6d34a22-537c-e881-530f-f9e7a956a78b"
 REVIEW_NOTES_REPO_NAME = "webapp-frontend"
 REVIEW_NOTES_REPO_BRANCH = "main"
-REVIEW_NOTES_PATH = "data/review_notes.json"
+# しおり・メモ（2026-12：学びの棚の data/review_notes.json から名称変更。旧データは破棄）。
+# ノート本体（data/notes.json）とは別ファイルにしている。しおり・メモの更新は頻度が高く、
+# 大きなノート本体の書き込みと sha が競合しないようにするため。
+NOTES_USER_PATH = "data/notes_user.json"
 
-REVIEW_NOTES_CONTENTS_API = (
+NOTES_USER_CONTENTS_API = (
     f"https://api.github.com/repos/{REVIEW_NOTES_REPO_OWNER}/{REVIEW_NOTES_REPO_NAME}"
-    f"/contents/{REVIEW_NOTES_PATH}"
+    f"/contents/{NOTES_USER_PATH}"
 )
 
-REVIEW_NOTES_DEFAULT = {"bookmarks": [], "memos": {}}
+NOTES_USER_DEFAULT = {"bookmarks": [], "memos": {}}
 
 
 def _require_review_secret(x_review_secret: str | None):
     """
-    書き込み系エンドポイント（しおり登録・メモ保存）共通の簡易認可チェック。
+    書き込み系エンドポイント（/notes/*・/favorites）共通の簡易認可チェック。
 
     NOTE: フロントエンドはビルド工程を持たない静的サイト（GitHub Pages）のため、
-    review.js に合言葉を直接書いてコミットすると、誰でもページのソースを見れば
+    notes-api.js に合言葉を直接書いてコミットすると、誰でもページのソースを見れば
     値が分かってしまう（＝実質無認可と同じになる）。そのため、この合言葉は
-    ソースにハードコードせず、review.js 側で初回操作時に prompt() で入力させ
+    ソースにハードコードせず、notes-api.js 側で初回操作時に prompt() で入力させ
     ブラウザの localStorage にのみ保持する方式を前提とする（詳細は
-    review.js の getReviewSecret() を参照）。あくまで「URLを知っているだけの
+    notes-api.js の getSecret() を参照）。あくまで「URLを知っているだけの
     第三者による誤操作・いたずら書き込み」を防ぐための最低限の措置であり、
     本格的な認証（ログイン等）の代替ではない点に留意すること。
     """
@@ -171,180 +176,263 @@ def _put_github_json_file(contents_api: str, branch: str, content: dict, sha: st
     return resp.json()
 
 
-def _get_review_notes_for_write():
+def _get_notes_user_for_write():
     return _get_github_json_for_write(
-        REVIEW_NOTES_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, REVIEW_NOTES_DEFAULT,
+        NOTES_USER_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, NOTES_USER_DEFAULT,
         headers=review_github_headers(),
     )
 
 
-def _put_review_notes_file(content: dict, sha: str | None, message: str):
+def _put_notes_user_file(content: dict, sha: str | None, message: str):
     return _put_github_json_file(
-        REVIEW_NOTES_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, content, sha, message,
+        NOTES_USER_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, content, sha, message,
         headers=review_github_headers(),
     )
 
 
 class BookmarkRequest(BaseModel):
-    chapter_id: str
+    entry_id: str
     bookmarked: bool
 
 
 # ============================
-# 復習ページ機能：章コンテンツの管理（2026-09 追加）
+# 相場ノート機能：ノートの管理（2026-12 追加。2026-09 の復習ページの章管理を併合）
 # ============================
-# review.js に直書きしていた章本文を data/review_chapters.json（webapp-frontend
-# リポジトリ）に切り出し、review_notes.json と同じ Contents API の仕組みで
-# 読み書きできるようにする。これにより、章の追加・編集をコードの修正なしに
-# 行えるようになる（POST /review/chapter を叩くか、GitHub上で直接JSONを編集する）。
-REVIEW_CHAPTERS_PATH = "data/review_chapters.json"
+# data/notes.json（webapp-frontend リポジトリ）にノート（大分類・中分類・小分類＝タイトル・出典・本文）を
+# 持つ。追加・編集・削除は POST /notes/entry・DELETE /notes/entry。読み取りは、フロントエンドが
+# GitHub Raw から直接行う（GET は設けていない）。
+# 本文は構造化ブロック（p / list / steps / table / image / callout）で、フロントエンドは textContent のみで
+# 描画する。ここでの検証は、その描画の前提（型・長さ・https のみの出典URL・画像パスの形式）を
+# サーバー側でも守るための多重防御であり、フロントエンド（notes-dom.js の toSafeNotesImagePath、
+# notes-markup.js）と規則が二重になっている。規則を変えるときは両方を直すこと。
+NOTES_PATH = "data/notes.json"
 
-REVIEW_CHAPTERS_CONTENTS_API = (
+NOTES_CONTENTS_API = (
     f"https://api.github.com/repos/{REVIEW_NOTES_REPO_OWNER}/{REVIEW_NOTES_REPO_NAME}"
-    f"/contents/{REVIEW_CHAPTERS_PATH}"
+    f"/contents/{NOTES_PATH}"
 )
 
-# data/review_chapters.json がまだ存在しない場合（初回稼働時）の初期コンテンツ。
-# 従来 review.js に直書きしていた4章分をそのまま初期値として引き継いでいる。
-REVIEW_CHAPTERS_DEFAULT = {
-    "chapters": [
-        {
-            "id": "candlestick-basics",
-            "group": "学びの棚サンプル",
-            "part": "第1部　値動きを読む基礎",
-            "title": "ローソク足とは何を表すか",
-            "readMinutes": 3,
-            "bodyHtml": (
-                "<p class=\"lead\">ローソク足は、ある期間（日足なら1日）の始値・高値・安値・終値の"
-                "4つの値を1本にまとめて表したものです。実体の色で「上がって終わったか、下がって終わったか」"
-                "が一目で分かり、上下に伸びるヒゲで期間中にどこまで値が動いたかが分かります。</p>"
-                "<p>実体が長いほど、その期間の始値と終値の差が大きい＝方向感のある値動きだったことを示します。"
-                "逆に実体が小さいほど、始値付近で終わった＝迷いのある値動きだったと解釈できます。</p>"
-                "<p>次の章では、実体に対してヒゲが極端に長い形（上ヒゲ・下ヒゲ）が何を示すのかを見ていきます。</p>"
-            ),
-        },
-        {
-            "id": "shadow-meaning",
-            "group": "学びの棚サンプル",
-            "part": "第1部　値動きを読む基礎",
-            "title": "上ヒゲ・下ヒゲの意味",
-            "readMinutes": 4,
-            "bodyHtml": (
-                "<p class=\"lead\">上ヒゲが長いローソク足は、一度は買われたものの、その水準を維持できなかった"
-                "足跡です。高値圏で出現すると、上昇の勢いが尽きかけているサインとして扱われることが多くあります。</p>"
-                "<p>重要なのは、<mark>ヒゲの長さそのものではなく、実体との比率</mark>です。実体が小さく上ヒゲだけが"
-                "極端に長い形は、買い方が高値で売り方に押し返された結果であり、需給が転換しつつある可能性を示します。</p>"
-                "<div class=\"callout\">この考え方は、スクリーニング条件の<strong>「出来高×上髭」</strong>および"
-                "<strong>「上髭実体比以上」</strong>のしきい値設定に対応しています。"
-                "<a href=\"../index.html\">この条件でスクリーニングする →</a></div>"
-                "<p>ただし、上ヒゲ単体で判断するのは危険です。出来高を伴わない上ヒゲは、単なる薄商いの振れであることも"
-                "多く、次の章で扱う出来高とあわせて確認する必要があります。</p>"
-            ),
-        },
-        {
-            "id": "volume-meaning",
-            "group": "学びの棚サンプル",
-            "part": "第1部　値動きを読む基礎",
-            "title": "出来高が語ること",
-            "readMinutes": 4,
-            "bodyHtml": (
-                "<p class=\"lead\">出来高は「その日、どれだけの株数が売買されたか」を示します。値動きの大きさだけ"
-                "でなく、その値動きにどれだけの参加者が関わっていたかを知る手がかりになります。</p>"
-                "<p>前日と比べて出来高が急増している場合、何らかのニュースや材料をきっかけに新規の参加者が増えたと"
-                "考えられます。上ヒゲ・下ヒゲと組み合わせることで、値動きの「勢い」と「信頼度」の両方を見ることが"
-                "できます。</p>"
-                "<div class=\"callout\">この考え方は、スクリーニング条件の<strong>「出来高倍率以上」</strong>の"
-                "しきい値設定に対応しています。<a href=\"../index.html\">この条件でスクリーニングする →</a></div>"
-            ),
-        },
-        {
-            "id": "heuristics-design",
-            "group": "学びの棚サンプル",
-            "part": "第2部　スクリーニングの考え方",
-            "title": "経験則判定の設計思想",
-            "readMinutes": 5,
-            "bodyHtml": (
-                "<p class=\"lead\">経験則判定（heuristics）は、複数のテクニカル指標を組み合わせて「上昇・下降"
-                "どちらの可能性が高いか」をスコアとして算出する仕組みです。</p>"
-                "<p>単一の指標だけで判断すると、ダマシ（一時的な逆行）に振り回されやすくなります。複数の指標が"
-                "同じ方向を示しているときほど、その方向感の信頼度が高いと考えるのが基本的な設計思想です。</p>"
-            ),
-        },
-    ]
+# data/notes.json がまだ存在しない場合（初回稼働時）の初期コンテンツ
+NOTES_DEFAULT = {"version": 1, "updatedAt": "", "entries": []}
+
+# ノートの id は一度使ったら変更しないこと（しおり・メモが id で紐付いているため、
+# 変更すると既存のしおり・メモが孤立する）。
+NOTES_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,59}$")
+NOTES_IMAGE_SRC_PATTERN = re.compile(r"^\.\./assets/notes/[A-Za-z0-9._-]+$")  # notes-dom.js と同じ規則
+NOTES_URL_PATTERN = re.compile(r"^https://\S+$")
+
+# 実データの最大値（major 7・minor 32・title 31・段落 102・箇条書き 83・表セル 63 文字）を十分に上回る値
+NOTES_MAX_MAJOR_LENGTH = 50
+NOTES_MAX_MINOR_LENGTH = 80
+NOTES_MAX_TITLE_LENGTH = 120
+NOTES_MAX_BLOCKS = 300
+NOTES_MAX_TEXT_LENGTH = 3000        # 段落・補足
+NOTES_MAX_ITEM_LENGTH = 1500        # 箇条書き・手順の1項目
+NOTES_MAX_ITEMS = 200
+NOTES_MAX_CELL_LENGTH = 1000
+NOTES_MAX_TABLE_ROWS = 200
+NOTES_MAX_TABLE_COLUMNS = 20
+NOTES_MAX_IMAGE_TEXT_LENGTH = 300   # 代替文・キャプション
+NOTES_MAX_SOURCE_NAME_LENGTH = 100
+NOTES_MAX_SOURCE_URL_LENGTH = 500
+NOTES_MAX_MEMO_LENGTH = 5000
+NOTES_CALLOUT_TONES = {"info", "caution"}
+
+# 画像（assets/notes/ へコミットする。base64 を JSON に埋め込む旧方式は廃止）
+NOTES_IMAGE_DIR = "assets/notes"
+NOTES_IMAGE_MAX_BYTES = 2 * 1024 * 1024   # notes-image.js の IMAGE_MAX_BYTES と同じ値（二重管理）
+NOTES_IMAGE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif"}
+NOTES_IMAGE_SIGNATURES = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
 }
 
 
-def _get_review_chapters_for_write():
+def _get_notes_for_write():
     return _get_github_json_for_write(
-        REVIEW_CHAPTERS_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, REVIEW_CHAPTERS_DEFAULT,
+        NOTES_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, NOTES_DEFAULT,
         headers=review_github_headers(),
     )
 
 
-def _put_review_chapters_file(content: dict, sha: str | None, message: str):
+def _put_notes_file(content: dict, sha: str | None, message: str):
     return _put_github_json_file(
-        REVIEW_CHAPTERS_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, content, sha, message,
+        NOTES_CONTENTS_API, REVIEW_NOTES_REPO_BRANCH, content, sha, message,
         headers=review_github_headers(),
     )
 
 
-def _cleanup_orphaned_review_data(chapter_id: str):
+def _today_jst() -> str:
+    return (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d")
+
+
+def _cleanup_orphaned_notes_user_data(entry_id: str):
     """
-    章削除時に、対応する review_notes.json 側の孤立データ（しおり・メモ）を
+    ノート削除時に、対応する notes_user.json 側の孤立データ（しおり・メモ）を
     あわせて削除する。
 
-    章コンテンツ（review_chapters.json）としおり・メモ（review_notes.json）は
-    別ファイルのため、章の削除コミットとは別にもう一度コミットが発生する
+    ノート本体（notes.json）としおり・メモ（notes_user.json）は別ファイルのため、
+    ノートの削除コミットとは別にもう一度コミットが発生する
     （1回のAPI呼び出しで2回コミットされる点に留意）。
 
-    このクリーンアップ自体が失敗しても章の削除そのものは取り消さない
-    （呼び出し元 delete_review_chapter() は、このクリーンアップの成否に
-    関わらず章の削除は成功として扱い、クリーンアップ結果は付随情報として
-    レスポンスに含めるのみとする）。
+    このクリーンアップ自体が失敗してもノートの削除そのものは取り消さない
+    （呼び出し元 delete_note_entry() は、このクリーンアップの成否に関わらず
+    削除は成功として扱い、クリーンアップ結果は付随情報としてレスポンスに含めるのみ）。
     """
     try:
-        content, sha = _get_review_notes_for_write()
+        content, sha = _get_notes_user_for_write()
         bookmarks = content.get("bookmarks", [])
         memos = content.get("memos", {})
 
-        bookmark_removed = chapter_id in bookmarks
-        memo_removed = chapter_id in memos
+        bookmark_removed = entry_id in bookmarks
+        memo_removed = entry_id in memos
 
         if not bookmark_removed and not memo_removed:
             return {"bookmark_removed": False, "memo_removed": False}
 
         if bookmark_removed:
-            content["bookmarks"] = [b for b in bookmarks if b != chapter_id]
+            content["bookmarks"] = [b for b in bookmarks if b != entry_id]
         if memo_removed:
-            memos.pop(chapter_id, None)
+            memos.pop(entry_id, None)
             content["memos"] = memos
 
-        _put_review_notes_file(
+        _put_notes_user_file(
             content,
             sha,
-            message=f"chore(review): cleanup orphaned data for deleted chapter {chapter_id}",
+            message=f"chore(notes): cleanup orphaned data for deleted entry {entry_id}",
         )
         return {"bookmark_removed": bookmark_removed, "memo_removed": memo_removed}
     except Exception as e:
         # クリーンアップの失敗は削除操作全体の失敗にはしない。
-        # 呼び出し元のレスポンスに detail として含め、必要なら手動で再実行できるようにする。
+        # 呼び出し元のレスポンスに含め、必要なら /notes/bookmark・/notes/memo で個別に整理できる。
         return {"error": str(e)}
 
 
-class ChapterUpsertRequest(BaseModel):
+class NoteSourceRequest(BaseModel):
+    name: str
+    url: str | None = None
+
+
+class NoteEntryRequest(BaseModel):
     id: str
-    group: str
-    part: str
+    major: str
+    minor: str
     title: str
-    readMinutes: int
-    bodyHtml: str
-
-
+    source: NoteSourceRequest | None = None
+    blocks: list[dict]
 
 
 class MemoRequest(BaseModel):
-    chapter_id: str
+    entry_id: str
     memo: str
+
+
+class NoteImageRequest(BaseModel):
+    mime: str
+    data_base64: str
+
+
+def _note_text(value, label: str, max_length: int, required: bool = True) -> str:
+    """文字列の検証。前後の空白は除く。不正なら ValueError（呼び出し元がエラー応答にする）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} は文字列で指定してください")
+    text = value.strip()
+    if required and not text:
+        raise ValueError(f"{label} が空です")
+    if len(text) > max_length:
+        raise ValueError(f"{label} は {max_length} 文字以内にしてください")
+    return text
+
+
+def _note_items(value, label: str, max_length: int) -> list[str]:
+    if not isinstance(value, list) or not value or len(value) > NOTES_MAX_ITEMS:
+        raise ValueError(f"{label} は 1〜{NOTES_MAX_ITEMS} 件の配列で指定してください")
+    return [_note_text(item, label, max_length) for item in value]
+
+
+def _validate_note_block(block: dict) -> dict:
+    """
+    本文ブロック1つを検証し、既知のキーだけで作り直して返す（余計なキーは捨てる）。
+    type を増やす場合は、フロントエンドの BLOCK_RENDERERS・notes-markup.js とあわせて追加する。
+    """
+    block_type = block.get("type")
+    if block_type == "p":
+        return {"type": "p", "text": _note_text(block.get("text"), "段落", NOTES_MAX_TEXT_LENGTH)}
+    if block_type in ("list", "steps"):
+        return {"type": block_type, "items": _note_items(block.get("items"), "項目", NOTES_MAX_ITEM_LENGTH)}
+    if block_type == "table":
+        head = block.get("head")
+        rows = block.get("rows")
+        if not isinstance(head, list) or not head or len(head) > NOTES_MAX_TABLE_COLUMNS:
+            raise ValueError("表の見出し行が不正です")
+        if not isinstance(rows, list) or not rows or len(rows) > NOTES_MAX_TABLE_ROWS:
+            raise ValueError("表の行が不正です")
+        if any(not isinstance(row, list) or len(row) != len(head) for row in rows):
+            raise ValueError("表の各行の列数が見出し行と一致しません")
+        return {
+            "type": "table",
+            "head": [_note_text(c, "表のセル", NOTES_MAX_CELL_LENGTH, required=False) for c in head],
+            "rows": [[_note_text(c, "表のセル", NOTES_MAX_CELL_LENGTH, required=False) for c in row] for row in rows],
+        }
+    if block_type == "image":
+        src = block.get("src")
+        if not isinstance(src, str) or not NOTES_IMAGE_SRC_PATTERN.match(src):
+            raise ValueError("画像のパスが不正です（../assets/notes/ 直下のファイルのみ指定できます）")
+        image = {"type": "image", "src": src,
+                 "alt": _note_text(block.get("alt", ""), "画像の代替文", NOTES_MAX_IMAGE_TEXT_LENGTH, required=False)}
+        caption = _note_text(block.get("caption", ""), "画像のキャプション", NOTES_MAX_IMAGE_TEXT_LENGTH, required=False)
+        if caption:
+            image["caption"] = caption
+        return image
+    if block_type == "callout":
+        tone = block.get("tone", "info")
+        if tone not in NOTES_CALLOUT_TONES:
+            raise ValueError("補足の種別が不正です")
+        return {"type": "callout", "tone": tone, "text": _note_text(block.get("text"), "補足", NOTES_MAX_TEXT_LENGTH)}
+    raise ValueError("未対応のブロック種別です")
+
+
+def _validate_note_entry(payload: NoteEntryRequest) -> dict:
+    """ノート1件を検証し、保存形式（キー順は data/notes.json と同じ）の dict を返す。不正なら ValueError。"""
+    if not NOTES_ID_PATTERN.match(payload.id):
+        raise ValueError("id は英数字・ハイフン・アンダースコアの60文字以内で指定してください")
+    if not payload.blocks or len(payload.blocks) > NOTES_MAX_BLOCKS:
+        raise ValueError(f"本文は 1〜{NOTES_MAX_BLOCKS} ブロックで指定してください")
+
+    entry = {
+        "id": payload.id,
+        "major": _note_text(payload.major, "大分類", NOTES_MAX_MAJOR_LENGTH),
+        "minor": _note_text(payload.minor, "中分類", NOTES_MAX_MINOR_LENGTH),
+        "title": _note_text(payload.title, "小分類（タイトル）", NOTES_MAX_TITLE_LENGTH),
+    }
+    if payload.source is not None:
+        source = {"name": _note_text(payload.source.name, "発信者名", NOTES_MAX_SOURCE_NAME_LENGTH)}
+        url = (payload.source.url or "").strip()
+        if url:
+            if len(url) > NOTES_MAX_SOURCE_URL_LENGTH or not NOTES_URL_PATTERN.match(url):
+                raise ValueError("出典URLは https:// で始まるURLで指定してください")
+            source["url"] = url
+        entry["source"] = source
+    entry["blocks"] = [_validate_note_block(block) for block in payload.blocks]
+    return entry
+
+
+def _decode_note_image(payload: NoteImageRequest) -> tuple[bytes, str]:
+    """画像の検証（形式・サイズ・先頭バイト）。(バイト列, 拡張子) を返す。不正なら ValueError。"""
+    extension = NOTES_IMAGE_EXTENSIONS.get(payload.mime)
+    if extension is None:
+        raise ValueError("画像は png / jpeg / gif のみ保存できます")
+    try:
+        data = base64.b64decode(payload.data_base64, validate=True)
+    except Exception:
+        raise ValueError("画像データを読み取れませんでした")
+    if not data or len(data) > NOTES_IMAGE_MAX_BYTES:
+        raise ValueError(f"画像は {NOTES_IMAGE_MAX_BYTES // 1024 // 1024}MB 以内にしてください")
+    if not data.startswith(NOTES_IMAGE_SIGNATURES[payload.mime]):
+        raise ValueError("画像の内容が指定された形式と一致しません")
+    return data, extension
+
 
 # ============================
 # お気に入りモード：条件の保存（2026-09 追加）
@@ -2687,32 +2775,34 @@ def quiz_answer(code: str, target_date: str, guess: str):
         return {"error": "quiz answer failed", "detail": str(e)}
 
 # ============================
-# /review/bookmark（復習ページ：しおりの追加／解除）
+# /notes/bookmark（相場ノート：しおりの追加／解除）
 # ============================
-@app.post("/review/bookmark")
-def set_review_bookmark(
+@app.post("/notes/bookmark")
+def set_note_bookmark(
     payload: BookmarkRequest,
     x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
 ):
     """
     しおりの追加／解除。
-    - bookmarked=true : chapter_id を bookmarks に追加（重複しても1件のみ保持）
-    - bookmarked=false: chapter_id を bookmarks から削除
+    - bookmarked=true : entry_id を bookmarks に追加（重複しても1件のみ保持）
+    - bookmarked=false: entry_id を bookmarks から削除
     """
     _require_review_secret(x_review_secret)
+    if not NOTES_ID_PATTERN.match(payload.entry_id):
+        return {"error": "invalid entry_id", "detail": "entry_id が不正です。"}
     try:
-        content, sha = _get_review_notes_for_write()
+        content, sha = _get_notes_user_for_write()
         bookmarks = set(content.get("bookmarks", []))
         if payload.bookmarked:
-            bookmarks.add(payload.chapter_id)
+            bookmarks.add(payload.entry_id)
         else:
-            bookmarks.discard(payload.chapter_id)
+            bookmarks.discard(payload.entry_id)
         content["bookmarks"] = sorted(bookmarks)
 
-        _put_review_notes_file(
+        _put_notes_user_file(
             content,
             sha,
-            message=f"chore(review): update bookmark {payload.chapter_id}={payload.bookmarked}",
+            message=f"chore(notes): update bookmark {payload.entry_id}={payload.bookmarked}",
         )
         return {"status": "ok", "bookmarks": content["bookmarks"]}
     except HTTPException:
@@ -2723,31 +2813,35 @@ def set_review_bookmark(
         return {"error": "failed to update bookmark", "detail": str(e)}
 
 # ============================
-# /review/memo（復習ページ：章ごとのメモ保存）
+# /notes/memo（相場ノート：ノートごとのメモ保存）
 # ============================
-@app.post("/review/memo")
-def set_review_memo(
+@app.post("/notes/memo")
+def set_note_memo(
     payload: MemoRequest,
     x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
 ):
     """
-    章ごとのメモを全文置き換えで保存する。
-    空文字（前後空白のみ含む）で送信された場合は該当章のメモを削除する。
+    ノートごとのメモを全文置き換えで保存する。
+    空文字（前後空白のみ含む）で送信された場合は該当ノートのメモを削除する。
     """
     _require_review_secret(x_review_secret)
+    if not NOTES_ID_PATTERN.match(payload.entry_id):
+        return {"error": "invalid entry_id", "detail": "entry_id が不正です。"}
+    if len(payload.memo) > NOTES_MAX_MEMO_LENGTH:
+        return {"error": "memo too long", "detail": f"メモは {NOTES_MAX_MEMO_LENGTH} 文字以内にしてください。"}
     try:
-        content, sha = _get_review_notes_for_write()
+        content, sha = _get_notes_user_for_write()
         memos = content.get("memos", {})
         if payload.memo.strip() == "":
-            memos.pop(payload.chapter_id, None)
+            memos.pop(payload.entry_id, None)
         else:
-            memos[payload.chapter_id] = payload.memo
+            memos[payload.entry_id] = payload.memo
         content["memos"] = memos
 
-        _put_review_notes_file(
+        _put_notes_user_file(
             content,
             sha,
-            message=f"chore(review): update memo for {payload.chapter_id}",
+            message=f"chore(notes): update memo for {payload.entry_id}",
         )
         return {"status": "ok", "memos": content["memos"]}
     except HTTPException:
@@ -2758,80 +2852,87 @@ def set_review_memo(
         return {"error": "failed to update memo", "detail": str(e)}
 
 # ============================
-# /review/chapter（復習ページ：章コンテンツの追加・更新・削除）
+# /notes/entry（相場ノート：ノートの追加・更新・削除）
 # ============================
-@app.post("/review/chapter")
-def upsert_review_chapter(
-    payload: ChapterUpsertRequest,
+@app.post("/notes/entry")
+def upsert_note_entry(
+    payload: NoteEntryRequest,
     x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
 ):
     """
-    章コンテンツの追加・更新（upsert）。
-    - payload.id が既存の章と一致する場合：その章を全項目で上書き（並び順は維持）
-    - 一致しない場合：新しい章として末尾に追加
-    章の id は一度使ったら変更しないこと（しおり・メモが id で紐付いているため、
+    ノートの追加・更新（upsert）。
+    - payload.id が既存のノートと一致する場合：そのノートを全項目で上書き（並び順は維持）
+    - 一致しない場合：新しいノートとして末尾に追加
+    ノートの id は一度使ったら変更しないこと（しおり・メモが id で紐付いているため、
     id を変更すると既存のしおり・メモが孤立する）。
+    応答は保存したノート1件と更新日（data/notes.json は大きいため全件は返さない）。
     """
     _require_review_secret(x_review_secret)
     try:
-        content, sha = _get_review_chapters_for_write()
-        chapters = content.get("chapters", [])
+        entry = _validate_note_entry(payload)
+    except ValueError as e:
+        return {"error": "invalid note", "detail": str(e)}
+    try:
+        content, sha = _get_notes_for_write()
+        entries = content.get("entries", [])
 
-        new_chapter = payload.model_dump()
-        index = next((i for i, c in enumerate(chapters) if c.get("id") == payload.id), None)
+        index = next((i for i, e in enumerate(entries) if e.get("id") == entry["id"]), None)
         if index is not None:
-            chapters[index] = new_chapter
+            entries[index] = entry
         else:
-            chapters.append(new_chapter)
-        content["chapters"] = chapters
+            entries.append(entry)
+        content["entries"] = entries
+        content.setdefault("version", 1)
+        content["updatedAt"] = _today_jst()
 
-        _put_review_chapters_file(
+        _put_notes_file(
             content,
             sha,
-            message=f"chore(review): upsert chapter {payload.id}",
+            message=f"chore(notes): upsert entry {entry['id']}",
         )
-        return {"status": "ok", "chapters": content["chapters"]}
+        return {"status": "ok", "entry": entry, "updatedAt": content["updatedAt"]}
     except HTTPException:
         raise
     except requests.HTTPError as e:
         return {"error": "github write failed", "detail": str(e)}
     except Exception as e:
-        return {"error": "failed to upsert chapter", "detail": str(e)}
+        return {"error": "failed to upsert note", "detail": str(e)}
 
 
-@app.delete("/review/chapter")
-def delete_review_chapter(
-    chapter_id: str,
+@app.delete("/notes/entry")
+def delete_note_entry(
+    entry_id: str,
     x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
 ):
     """
-    章コンテンツの削除。
-    NOTE: 削除に成功すると、review_notes.json 側に残っている当該 chapter_id の
-    しおり・メモも自動的にあわせて削除する（_cleanup_orphaned_review_data）。
-    このクリーンアップが失敗した場合でも章そのものの削除は成功として扱い、
-    レスポンスの "cleanup" にエラー内容を含める（手動で /review/bookmark・
-    /review/memo を使って個別に整理することも可能）。
+    ノートの削除。
+    NOTE: 削除に成功すると、notes_user.json 側に残っている当該 entry_id の
+    しおり・メモも自動的にあわせて削除する（_cleanup_orphaned_notes_user_data）。
+    このクリーンアップが失敗した場合でもノートそのものの削除は成功として扱い、
+    レスポンスの "cleanup" にエラー内容を含める（手動で /notes/bookmark・
+    /notes/memo を使って個別に整理することも可能）。
     """
     _require_review_secret(x_review_secret)
     try:
-        content, sha = _get_review_chapters_for_write()
-        chapters = content.get("chapters", [])
-        remaining = [c for c in chapters if c.get("id") != chapter_id]
-        if len(remaining) == len(chapters):
-            return {"error": "chapter not found", "detail": chapter_id}
-        content["chapters"] = remaining
+        content, sha = _get_notes_for_write()
+        entries = content.get("entries", [])
+        remaining = [e for e in entries if e.get("id") != entry_id]
+        if len(remaining) == len(entries):
+            return {"error": "note not found", "detail": entry_id}
+        content["entries"] = remaining
+        content["updatedAt"] = _today_jst()
 
-        _put_review_chapters_file(
+        _put_notes_file(
             content,
             sha,
-            message=f"chore(review): delete chapter {chapter_id}",
+            message=f"chore(notes): delete entry {entry_id}",
         )
 
-        cleanup_result = _cleanup_orphaned_review_data(chapter_id)
+        cleanup_result = _cleanup_orphaned_notes_user_data(entry_id)
 
         return {
             "status": "ok",
-            "chapters": content["chapters"],
+            "updatedAt": content["updatedAt"],
             "cleanup": cleanup_result,
         }
     except HTTPException:
@@ -2839,7 +2940,52 @@ def delete_review_chapter(
     except requests.HTTPError as e:
         return {"error": "github write failed", "detail": str(e)}
     except Exception as e:
-        return {"error": "failed to delete chapter", "detail": str(e)}
+        return {"error": "failed to delete note", "detail": str(e)}
+
+# ============================
+# /notes/image（相場ノート：画像の保存）
+# ============================
+@app.post("/notes/image")
+def upload_note_image(
+    payload: NoteImageRequest,
+    x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
+):
+    """
+    画像を assets/notes/ へコミットし、本文の image ブロックの src に使うパスを返す。
+    - ファイル名はサーバーで決める（日時＋乱数。クライアント指定の名前・パスは使わない。
+      パストラバーサルや既存ファイルの上書きを避けるため）。
+    - 形式・サイズ・先頭バイトを検証する。
+    - 画像はコミット後、GitHub Pages に反映されるまで表示できない（反映待ちがある）。
+    """
+    _require_review_secret(x_review_secret)
+    try:
+        _, extension = _decode_note_image(payload)
+    except ValueError as e:
+        return {"error": "invalid image", "detail": str(e)}
+    try:
+        file_name = f"{(datetime.utcnow() + timedelta(hours=9)).strftime('%Y%m%d-%H%M%S')}-{random.randrange(16 ** 4):04x}.{extension}"
+        contents_api = (
+            f"https://api.github.com/repos/{REVIEW_NOTES_REPO_OWNER}/{REVIEW_NOTES_REPO_NAME}"
+            f"/contents/{NOTES_IMAGE_DIR}/{file_name}"
+        )
+        # 新規ファイルのため sha は付けない（同名が既にあれば GitHub が 422 を返し、上書きされない）
+        resp = requests.put(
+            contents_api,
+            headers=review_github_headers(),
+            json={
+                "message": f"chore(notes): add image {file_name}",
+                "content": payload.data_base64,
+                "branch": REVIEW_NOTES_REPO_BRANCH,
+            },
+        )
+        resp.raise_for_status()
+        return {"status": "ok", "path": f"../{NOTES_IMAGE_DIR}/{file_name}"}
+    except HTTPException:
+        raise
+    except requests.HTTPError as e:
+        return {"error": "github write failed", "detail": str(e)}
+    except Exception as e:
+        return {"error": "failed to upload image", "detail": str(e)}
 
 # ============================
 # /favorites（お気に入りモード：条件の保存・解除）
