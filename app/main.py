@@ -333,6 +333,10 @@ class NoteImageRequest(BaseModel):
     data_base64: str
 
 
+class NoteOrderRequest(BaseModel):
+    ids: list[str]
+
+
 def _note_text(value, label: str, max_length: int, required: bool = True) -> str:
     """文字列の検証。前後の空白は除く。不正なら ValueError（呼び出し元がエラー応答にする）。"""
     if not isinstance(value, str):
@@ -1555,6 +1559,12 @@ def screening(
 
                     change_rate = (today_close - prev_close) / prev_close * 100
 
+                    # 出来高・売買代金（2026-12 追加）。売買代金は ratio モードと同じ定義（出来高×終値）。
+                    # 出来高が欠損している銘柄もランキングからは除外せず（順位は値上がり率のみで決まる）、
+                    # 出来高・売買代金の両方を None にする（画面は「-」を表示する）。
+                    today_vol = today.get("v")
+                    has_volume = isinstance(today_vol, (int, float)) and today_vol >= 0
+
                     results.append({
                         "コード": code,
                         "銘柄名": name,
@@ -1563,6 +1573,8 @@ def screening(
                         "値上がり率": round(change_rate, 2),
                         "当日終値": today_close,
                         "前日終値": prev_close,
+                        "出来高": int(today_vol) if has_volume else None,
+                        "売買代金": round(today_vol * today_close, 0) if has_volume else None,
                         "日付": target_date
                     })
 
@@ -2941,6 +2953,54 @@ def delete_note_entry(
         return {"error": "github write failed", "detail": str(e)}
     except Exception as e:
         return {"error": "failed to delete note", "detail": str(e)}
+
+# ============================
+# /notes/order（相場ノート：並び順の保存）
+# ============================
+@app.post("/notes/order")
+def reorder_note_entries(
+    payload: NoteOrderRequest,
+    x_review_secret: str | None = Header(default=None, alias="X-Review-Secret"),
+):
+    """
+    ノートの並び順を保存する（2026-12 追加）。
+    - payload.ids は、新しい順に並べた「全ノートの id」。大分類・中分類は「配列内で初めて登場した順」で
+      決まるため、フロントエンドは大分類・中分類・ノートの並び替え結果を1本の id 配列にして送る。
+    - 現在の notes.json のノート一覧と過不足・重複がある場合（別の端末で追加・削除された等）は、
+      何も書き込まずエラーを返す（並び替えで他の変更を巻き戻したり、ノートを消したりしないため）。
+    - ノートの内容そのものは変更しない（配列の並べ替えのみ）。
+    """
+    _require_review_secret(x_review_secret)
+    try:
+        content, sha = _get_notes_for_write()
+        entries = content.get("entries", [])
+        by_id = {e.get("id"): e for e in entries}
+
+        if (
+            len(payload.ids) != len(entries)
+            or len(set(payload.ids)) != len(payload.ids)
+            or set(payload.ids) != set(by_id)
+        ):
+            return {
+                "error": "order mismatch",
+                "detail": "ノートの一覧が変わっています。ページを再読み込みしてから、もう一度並び替えてください。",
+            }
+
+        content["entries"] = [by_id[entry_id] for entry_id in payload.ids]
+        content["updatedAt"] = _today_jst()
+
+        _put_notes_file(
+            content,
+            sha,
+            message="chore(notes): reorder entries",
+        )
+        return {"status": "ok", "updatedAt": content["updatedAt"]}
+    except HTTPException:
+        raise
+    except requests.HTTPError as e:
+        return {"error": "github write failed", "detail": str(e)}
+    except Exception as e:
+        return {"error": "failed to reorder notes", "detail": str(e)}
 
 # ============================
 # /notes/image（相場ノート：画像の保存）
