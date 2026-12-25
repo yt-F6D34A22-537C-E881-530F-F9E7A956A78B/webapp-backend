@@ -317,7 +317,7 @@ class NoteSourceRequest(BaseModel):
 class NoteEntryRequest(BaseModel):
     id: str
     major: str
-    minor: str
+    minor: str = ""   # 中分類は任意（2026-12）。空文字なら、目次では大分類の直下に表示される
     title: str
     source: NoteSourceRequest | None = None
     blocks: list[dict]
@@ -407,7 +407,7 @@ def _validate_note_entry(payload: NoteEntryRequest) -> dict:
     entry = {
         "id": payload.id,
         "major": _note_text(payload.major, "大分類", NOTES_MAX_MAJOR_LENGTH),
-        "minor": _note_text(payload.minor, "中分類", NOTES_MAX_MINOR_LENGTH),
+        "minor": _note_text(payload.minor, "中分類", NOTES_MAX_MINOR_LENGTH, required=False),
         "title": _note_text(payload.title, "小分類（タイトル）", NOTES_MAX_TITLE_LENGTH),
     }
     if payload.source is not None:
